@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import functools
 import logging
 import math
 import os
@@ -31,6 +32,15 @@ FIT_SIZE = 64
 # A first reading below this confidence gets a second opinion from TrOCR.
 READ_AGAIN = 0.75
 MIN_WORD_OVERLAP = 0.35
+# Checking tone marks: the height the line is compared at, how well the unmarked
+# letters must fit it, how many pixels two spellings must differ by, and how
+# much of that difference must favour the new one.
+MARK_WORK_HEIGHT = 96
+MARK_MIN_FIT = 0.45
+MARK_MIN_DIFFERENCE = 6
+MARK_MIN_GAIN = 0.35
+# How far, relative to the line's height, a letter may sit from where the font puts it.
+MARK_NUDGE = 0.03
 # Letters that differ only by tone or hat: one reading, many spellings.
 _TONES = (
     "aàáảãạăằắẳẵặâầấẩẫậ", "eèéẻẽẹêềếểễệ", "iìíỉĩị", "oòóỏõọôồốổỗộơờớởỡợ", "uùúủũụưừứửữự", "yỳýỷỹỵ", "dđ",
@@ -169,6 +179,138 @@ def _merge_readings(display: str, toned: str, toned_confidence: float) -> str:
     return "".join(out)
 
 
+def _draw(face: ImageFont.FreeTypeFont, text: str, size: tuple[int, int], origin: tuple[int, int]) -> np.ndarray:
+    canvas = Image.new("L", size, 0)
+    ImageDraw.Draw(canvas).text(origin, text, font=face, fill=255, anchor="ls")
+    return np.array(canvas) > 127
+
+
+@functools.lru_cache(maxsize=4096)
+def _has_glyph(file: str, letter: str) -> bool:
+    """Whether a font draws this letter, rather than the box it draws for any it lacks."""
+    face = ImageFont.truetype(str(FONT_DIR / file), FIT_SIZE)
+    size, origin = (2 * FIT_SIZE, 2 * FIT_SIZE), (FIT_SIZE // 2, FIT_SIZE)
+    return not np.array_equal(_draw(face, letter, size, origin), _draw(face, "\U0010fffd", size, origin))
+
+
+def _mark_gain(added: np.ndarray, removed: np.ndarray, near_ink: np.ndarray) -> float:
+    """Net pixels a change of spelling explains: marks gained on ink, or dropped off it."""
+    return float(near_ink[added].sum() * 2 - added.sum() + removed.sum() - near_ink[removed].sum() * 2)
+
+
+def check_marks(ink: np.ndarray, text: str, font: Font) -> str:
+    """Puts on each vowel the tone mark that is really drawn above or below it.
+
+    Readers often drop a mark or take one for another on heavy display type:
+    LÀ GÌ comes back as LÀ GI, KHUYẾN as KHUYÉN. The marks are in the ink, so
+    each spelling of a vowel is drawn in the matched font, laid on the line
+    the way the unmarked letters fit it, and the one whose marks land on ink
+    and nowhere else wins. Spellings differ only where their marks do, so
+    the letters themselves, however well the font fits, cancel out.
+    """
+    # Only vowels: the bar of Đ lies inside the letter, where heavier type than the
+    # matched font would always seem to have ink for it.
+    positions = [i for i, letter in enumerate(text) if letter.lower() in _FAMILY and letter.lower() not in "dđ"]
+    box = _bbox(ink)
+    if not positions or box is None or not (path := FONT_DIR / font.file).exists():
+        return text
+    x0, y0, x1, y1 = box
+    # Small type is enlarged too: its marks are only a few pixels across.
+    scale = MARK_WORK_HEIGHT / (y1 - y0)
+    width, height = max(1, round((x1 - x0) * scale)), max(1, round((y1 - y0) * scale))
+    resample = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    seen = cv2.resize(ink[y0:y1, x0:x1].astype(np.float32), (width, height), interpolation=resample) > 0.5
+    near_ink = cv2.dilate(seen.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    def base(letter: str) -> str:
+        family = _FAMILY.get(letter.lower())
+        return letter if family is None else (family[0].upper() if letter.isupper() else family[0])
+
+    face = ImageFont.truetype(str(path), FIT_SIZE)
+    plain = "".join(base(letter) for letter in text)
+    left, top, right, bottom = face.getbbox(plain, anchor="ls")
+    margin = FIT_SIZE
+    size = (right - left + 2 * margin, bottom - top + 2 * margin)
+    origin = (margin - left, margin - top)
+    drawn_plain = _draw(face, plain, size, origin)
+    plain_box = _bbox(drawn_plain)
+    if plain_box is None:
+        return text
+    px0, py0, px1, py1 = plain_box
+    sx = width / (px1 - px0)
+
+    def place(drawn: np.ndarray, sy: float, shift: float) -> np.ndarray:
+        matrix = np.float32([[sx, 0, -px0 * sx], [0, sy, shift - py0 * sy]])
+        return cv2.warpAffine(drawn.astype(np.float32), matrix, (width, height), flags=cv2.INTER_LINEAR) > 0.5
+
+    # Fit the unmarked letters: the marks are what is left over.
+    best: tuple[float, float, float] | None = None
+    for stretch in np.linspace(0.8, 1.25, 10):
+        sy = sx * float(stretch)
+        tall = (py1 - py0) * sy
+        for shift in np.arange(min(0.0, height - tall) - 2, max(0.0, height - tall) + 3):
+            placed = place(drawn_plain, sy, float(shift))
+            fit = float((placed & seen).sum()) / max(int((placed | seen).sum()), 1)
+            if best is None or fit > best[0]:
+                best = (fit, sy, float(shift))
+    if best is None or best[0] < MARK_MIN_FIT:
+        return text
+    _, sy, shift = best
+
+    current = text
+    nudge = max(1, round(MARK_NUDGE * height))
+    # A second pass lets a letter take a hat first and its tone next.
+    for i in positions + positions:
+        # Each spelling of the letter is drawn alone at the same pen position: all
+        # that differs between two of them is then the letter itself.
+        pen = (origin[0] + round(face.getlength(plain[:i])), origin[1])
+        start = (pen[0] - px0) * sx
+        end = (origin[0] + face.getlength(plain[: i + 1]) - px0) * sx
+        pad = 0.15 * (end - start)
+        w0, w1 = max(0, int(start - pad)), min(width, int(math.ceil(end + pad)))
+        c0, c1 = max(0, w0 - nudge), min(width, w1 + nudge)
+        if w1 - w0 < 2:
+            continue
+        window = np.zeros((height, c1 - c0), bool)
+        window[:, w0 - c0 : w1 - c0] = True
+        seen_here, near_here = seen[:, c0:c1], near_ink[:, c0:c1]
+        here = place(_draw(face, current[i], size, pen), sy, shift)[:, c0:c1] & window
+        # Letter widths differ between fonts and spellings, so the letter may sit a
+        # little aside. Where it sits is read from the letter, not from its marks.
+        offset = [0, 0]
+        for axis in (1, 0):
+            best_fit = -1.0
+            for step in range(-nudge, nudge + 1):
+                trial_offset = list(offset)
+                trial_offset[axis] = step
+                moved = np.roll(here, tuple(trial_offset), axis=(0, 1))
+                fit = float((moved & seen_here).sum()) / max(int((moved | (seen_here & window)).sum()), 1)
+                if fit > best_fit:
+                    best_fit, best_step = fit, step
+            offset[axis] = best_step
+        offset = tuple(offset)
+        family = _FAMILY[current[i].lower()]
+        winner, winner_gain = None, 0.0
+        for other in family.upper() if current[i].isupper() else family:
+            # A font without the letter draws a box, which says nothing about marks.
+            if other == current[i] or not _has_glyph(font.file, other):
+                continue
+            there = place(_draw(face, other, size, pen), sy, shift)[:, c0:c1] & window
+            added, removed = there & ~here, here & ~there
+            differ = int(added.sum() + removed.sum())
+            if differ < MARK_MIN_DIFFERENCE:
+                continue
+            gain = _mark_gain(np.roll(added, offset, axis=(0, 1)), np.roll(removed, offset, axis=(0, 1)), near_here)
+            # The spelling that explains the most ink wins, if most of its change is right.
+            if gain >= MARK_MIN_GAIN * differ and gain > winner_gain:
+                winner, winner_gain = other, gain
+        if winner is not None:
+            current = current[:i] + winner + current[i + 1 :]
+    if current != text:
+        log.info("Read the marks on %r as %r", text, current)
+    return current
+
+
 def _separate(crop: np.ndarray, rim: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Splits a text crop into (text colour, background colour, alpha)."""
     samples = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
@@ -226,6 +368,7 @@ def extract_text(rgb: np.ndarray) -> tuple[list[Layer], np.ndarray]:
 
         if confidence < READ_AGAIN:
             content = _merge_readings(engine.read_line(crop), content, confidence) or content
+        content = check_marks(alpha > 0.5, content, match_font(alpha > 0.5, content)[0])
         font, font_size, baseline_x, baseline_y, overlap, stretch = match_font(alpha > 0.5, content)
         # Misread words and display fonts render nothing like the ink. Replacing
         # them would corrupt the picture, so they stay graphics for the segmenter.
@@ -296,6 +439,7 @@ def label_words(layers: list[Layer]) -> None:
         content = _merge_readings(engine.read_line(framed), toned, confidence)
         if sum(character.isalnum() for character in content) < MIN_WORD_LETTERS:
             continue
+        content = check_marks(ink, content, match_font(ink, content)[0])
         font, font_size, x, y, overlap, stretch = match_font(ink, content)
         # Shapes that only look like a row of letters draw nothing like any spelling.
         if overlap < MIN_WORD_OVERLAP:

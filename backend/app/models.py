@@ -408,7 +408,15 @@ class Engine:
                 yield
             finally:
                 if visiting:
-                    painter.to("cpu")
+                    # Parked, not run, on the CPU: diffusers warns about fp16 there regardless.
+                    from diffusers.utils import logging as diffusers_logging
+
+                    level = diffusers_logging.get_verbosity()
+                    diffusers_logging.set_verbosity_error()
+                    try:
+                        painter.to("cpu")
+                    finally:
+                        diffusers_logging.set_verbosity(level)
                     torch.cuda.empty_cache()
 
     @torch.inference_mode()

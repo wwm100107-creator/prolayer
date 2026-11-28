@@ -33,6 +33,18 @@ PAGE_EDGE_STEP = 3.0
 PAGE_EVEN = 2.0
 PAGE_SHADOW_RING = 4
 PAGE_SHADOW_EDGED = 0.6
+# Shadows on the shapes of a design: a shape is plain when this share of it is
+# within this Lab distance of its commonest colour. A shadow on it is at least
+# this dark somewhere, and is carried this many pixels past where it can be read.
+SURFACE_MIN_PIXELS = 400
+SURFACE_EVEN = 0.6
+SURFACE_EVEN_DISTANCE = 6.0
+SURFACE_MIN_DARKNESS = 0.03
+SURFACE_PEAK_DARKNESS = 0.08
+SURFACE_SHADOW_REACH = 6
+# How far from a shadow its caster may stop, and how fast a shadow fades away from it.
+CASTER_REACH = 8
+CASTER_FALLOFF = 12.0
 
 
 def _gradient(lightness: np.ndarray) -> np.ndarray:
@@ -193,6 +205,119 @@ def on_page(rgb: np.ndarray, page: np.ndarray, taken: np.ndarray) -> np.ndarray:
         ring = around & ~taken[y0:y1, x0:x1]
         keep[label] = ring.sum() >= 8 and float(crisp[y0:y1, x0:x1][ring].mean()) <= PAGE_SHADOW_EDGED
     return np.where(keep[labels], darkness, 0).astype(np.float32)
+
+
+def _caster(owner: np.ndarray, shade: np.ndarray, darkness: np.ndarray, candidates: np.ndarray) -> int:
+    """Which of the layers beside a shadow casts it.
+
+    A shadow is darkest close to what casts it. Something that merely pokes
+    into it, like a stripe ending on the shadowed card, has only a little of
+    the shadow near it.
+    """
+    if len(candidates) == 1:
+        return int(candidates[0])
+    weight = darkness[shade]
+    best, best_score = int(candidates[0]), -1.0
+    for candidate in candidates:
+        distance = cv2.distanceTransform((owner != candidate).astype(np.uint8), cv2.DIST_L2, 5)[shade]
+        score = float((weight * np.exp(-distance / CASTER_FALLOFF)).sum())
+        if score > best_score:
+            best, best_score = int(candidate), score
+    return best
+
+
+def on_surfaces(
+    rgb: np.ndarray, masks: list[np.ndarray], skip: set[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Shadows that layers cast onto the plain shapes below them, in a design.
+
+    `masks` are the visible parts of the layers, bottom to top. A card's own
+    colour is known from the rest of the card, so a shadow on it is read the
+    same way as on the page: darker, same hue, fading into the card, and
+    touching a layer above it, which casts it. Returns (opacity, index of the
+    layer casting it, or -1). Layers in `skip` are never taken as surfaces.
+    """
+    height, width = rgb.shape[:2]
+    alpha = np.zeros((height, width), np.float32)
+    caster = np.full((height, width), -1, np.int32)
+    if len(masks) < 2:
+        return alpha, caster
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    crisp = _dilate(_gradient(lab[..., 0]) >= PAGE_EDGE_STEP, 2)
+    owner = np.full((height, width), -1, np.int32)
+    for z, mask in enumerate(masks):
+        owner[mask] = z
+    colour_sum = rgb.astype(np.float32).sum(axis=2)
+    for b, surface in enumerate(masks):
+        if b in skip or surface.sum() < SURFACE_MIN_PIXELS:
+            continue
+        box = _bbox(_dilate(surface, SURFACE_SHADOW_REACH))
+        x0, y0, x1, y1 = box
+        part = surface[y0:y1, x0:x1]
+        above = owner[y0:y1, x0:x1] > b
+        if not (_dilate(part, 2) & above).any():
+            continue
+        # The card's own colour: the most common one on it.
+        pixels = rgb[y0:y1, x0:x1][part]
+        codes = (pixels // 4).astype(np.int32) @ np.array([4096, 64, 1], np.int32)
+        common = codes == np.bincount(codes).argmax()
+        lit = np.median(pixels[common], axis=0).astype(np.float32)
+        lit_lab = cv2.cvtColor(lit.reshape(1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB).reshape(3).astype(np.float32)
+        crop_lab = lab[y0:y1, x0:x1]
+        near_lit = np.linalg.norm(crop_lab[part] - lit_lab, axis=1) <= SURFACE_EVEN_DISTANCE
+        if float(near_lit.mean()) < SURFACE_EVEN:
+            continue
+        darkness = np.clip(1 - (colour_sum[y0:y1, x0:x1] + 1) / (float(lit.sum()) + 1), 0, 1)
+        chroma = np.hypot(crop_lab[..., 1] - lit_lab[1], crop_lab[..., 2] - lit_lab[2])
+        like = (
+            part
+            & ~crisp[y0:y1, x0:x1]
+            & (darkness >= SURFACE_MIN_DARKNESS)
+            & (darkness <= MAX_ALPHA)
+            & (chroma <= MAX_CHROMA_SHIFT)
+        )
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(like.astype(np.uint8), connectivity=8)
+        found = np.zeros(part.shape, bool)
+        local_caster = np.full(part.shape, -1, np.int32)
+        for label in range(1, count):
+            if stats[label, cv2.CC_STAT_AREA] < PAGE_SHADOW_MIN_PIXELS:
+                continue
+            shade = labels == label
+            if float(darkness[shade].max()) < SURFACE_PEAK_DARKNESS:
+                continue
+            # The caster's edge is crisp, so the readable shadow starts a few pixels off it.
+            touching = np.unique(owner[y0:y1, x0:x1][_dilate(shade, CASTER_REACH) & above])
+            if not len(touching):
+                continue
+            # Most of its outline on the card has to fade away; along the caster it cannot.
+            around = _dilate(shade, PAGE_SHADOW_RING) & ~shade
+            ring = around & part & ~_dilate(above, CASTER_REACH)
+            if ring.sum() < 8 or float(crisp[y0:y1, x0:x1][ring].mean()) > PAGE_SHADOW_EDGED:
+                continue
+            found |= shade
+            local_caster[shade] = _caster(owner[y0:y1, x0:x1], shade, darkness, touching)
+        if not found.any():
+            continue
+        # The last pixels before the caster's edge mix with its colour. The shadow
+        # carries on across them and under the caster, so no light rim is left.
+        band = _dilate(found, SURFACE_SHADOW_REACH) & ~found & (part | above)
+        known = found | (part & ~band)
+        levels = np.where(found, darkness, 0)
+        levels = np.repeat(np.clip(levels * 255 + 0.5, 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+        carried = _smooth_fill(levels, known)[..., 0] / 255.0
+        opacity = np.where(found, darkness, np.where(band, carried, 0)).astype(np.float32)
+        _, nearest = cv2.distanceTransformWithLabels(
+            (~found).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        by_label = np.full(int(nearest.max()) + 1, -1, np.int32)
+        by_label[nearest[found]] = local_caster[found]
+        cast_by = np.where(opacity > ALPHA_EPS, by_label[nearest], -1)
+        region = (opacity > ALPHA_EPS) & (cast_by >= 0)
+        view_alpha, view_caster = alpha[y0:y1, x0:x1], caster[y0:y1, x0:x1]
+        stronger = region & (opacity > view_alpha)
+        view_alpha[stronger] = opacity[stronger]
+        view_caster[stronger] = cast_by[stronger]
+    return alpha, caster
 
 
 def relight(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:

@@ -34,6 +34,11 @@ SMOOTH_DETAIL = 2.0
 SMOOTH_FILL_SIDE = 1024
 # Lab distance within which a pixel still counts as the plain page.
 PAGE_COLOUR_DISTANCE = 7.0
+# A photo's sky: mean grain on it (pixel off its 3x3 median), and the share of the
+# rest of the picture that is flat (5x5 variance below the spread) stays under.
+PHOTO_GRAIN = 0.15
+PHOTO_FLAT_SPREAD = 4.0
+PHOTO_FLAT_SHARE = 0.35
 
 # Finding what the point grid missed.
 GAP_ROUNDS = 6
@@ -41,6 +46,8 @@ SHADOW_CLEARANCE = 12
 SHADOW_MIN_PIXELS = 64
 SHADOW_PROVEN = 0.6
 SHADOW_EDGE = 3
+# How far a soft shadow is carried on under what casts it.
+SHADOW_CARRY = 24
 MAX_GAP_LAYERS = 24
 GAP_MARGIN = 2
 GAP_MIN_AREA = 0.001
@@ -107,6 +114,21 @@ LEARNED_COLOUR_SCALE = 0.04
 # Holes at least this share of the picture get their colour from a smooth fill.
 LARGE_HOLE = 0.03
 CONTACT_KEEP = 0.5
+# Content printed on a card: the card must be this big and this plain (share of it
+# within a Lab distance of its own colour); content is further than CONTENT_COLOUR
+# from that colour, clear of the card's border, ends at a crisp edge, and covers at
+# most a share of the card. Pieces closer than a share of their height go together.
+CONTENT_MIN_CARD = 2000
+CONTENT_EVEN = 0.6
+CONTENT_EVEN_DISTANCE = 6.0
+CONTENT_COLOUR = 25.0
+CONTENT_RIM = 4
+CONTENT_CRISP = 0.6
+CONTENT_MAX_SHARE = 0.35
+CONTENT_GROUP = 1.0
+CONTENT_TOUCH = 0.25
+CONTENT_LINE = 0.5
+CONTENT_ON_RIM = 0.3
 FRINGE = 2
 
 # What a run of letters looks like, relative to its line height.
@@ -535,6 +557,23 @@ def _find_page(rgb: np.ndarray, logits: np.ndarray, scores: np.ndarray) -> np.nd
     return keep[labels]
 
 
+def _is_photo_backdrop(rgb: np.ndarray, page: np.ndarray) -> bool:
+    """True when the plain surface found is a clear sky or wall in a photograph.
+
+    It is as smooth as a page, but a camera leaves grain on it, and the rest
+    of a photo is texture where a design is mostly flat colour.
+    """
+    core = ~_dilate(~page, 3)
+    rest = ~_dilate(page, 2)
+    if not core.any() or rest.mean() < 0.05:
+        return False
+    grain = np.abs(rgb.astype(np.int16) - cv2.medianBlur(rgb, 3).astype(np.int16)).max(axis=2)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    spread = cv2.blur(gray * gray, (5, 5)) - cv2.blur(gray, (5, 5)) ** 2
+    flat_share = float((spread[rest] < PHOTO_FLAT_SPREAD).mean())
+    return float(grain[core].mean()) >= PHOTO_GRAIN and flat_share < PHOTO_FLAT_SHARE
+
+
 def _flat_shapes(rgb: np.ndarray, region: np.ndarray, min_pixels: int) -> list[np.ndarray]:
     """Cuts a leftover region along its colour edges, for drawn art SAM cannot outline."""
     flat = region & (_colour_edges(rgb) < SHAPE_EDGE)
@@ -856,7 +895,14 @@ def _claim_fringe(visible: list[np.ndarray], page: np.ndarray, word_ids: set[int
 def _seal(rgba: np.ndarray, sealable: np.ndarray) -> np.ndarray:
     """Closes pinholes and slits inside a layer where nothing should show through."""
     solid = rgba[..., 3] > 128
-    holes = _fill_interior(solid) & ~solid & sealable
+    enclosed = _fill_interior(solid) & ~solid
+    if not (enclosed & sealable).any():
+        return rgba
+    # A hole that partly shows what lies below is the middle of a ring, not a pinhole:
+    # its soft rim must stay soft.
+    count, labels = cv2.connectedComponents(enclosed.astype(np.uint8), connectivity=8)
+    open_holes = np.unique(labels[enclosed & ~sealable])
+    holes = enclosed & ~np.isin(labels, open_holes[open_holes > 0])
     if not holes.any():
         return rgba
     rgba = rgba.copy()
@@ -944,6 +990,101 @@ def _is_container(mask: np.ndarray, regions: np.ndarray) -> bool:
 def _is_surface(mask: np.ndarray, regions: np.ndarray, found_in_gaps: np.ndarray) -> bool:
     """Something objects stand on. What the object grid missed is never a figure."""
     return bool((mask & found_in_gaps).sum() >= 0.5 * mask.sum()) or _is_container(mask, regions)
+
+
+def _lift_contents(
+    rgb: np.ndarray, visible: list[np.ndarray], regions: np.ndarray, found_in_gaps: np.ndarray, min_pixels: int
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Lifts what is drawn on a card, but was never outlined on its own, off the card.
+
+    SAM often takes a card together with the words or marks printed on it.
+    On a plain card those stand out: another colour, inside the card, ending at
+    a crisp edge. A soft shadow on the card is darker too, but fades instead.
+    Each cluster of them becomes a layer above the card. Returned with the
+    card's colour and the cluster's own, which give its edges' opacity exactly.
+    """
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    crisp = _colour_edges(rgb) >= SHAPE_EDGE
+    lifted: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for card in visible:
+        if card.sum() < CONTENT_MIN_CARD or not _is_surface(card, regions, found_in_gaps):
+            continue
+        x0, y0, x1, y1 = _pad_box(_bbox(card), 2, rgb.shape[1], rgb.shape[0])
+        part = card[y0:y1, x0:x1]
+        colours = lab[y0:y1, x0:x1]
+        pixels = rgb[y0:y1, x0:x1][part]
+        codes = (pixels // 4).astype(np.int32) @ np.array([4096, 64, 1], np.int32)
+        own_rgb = np.median(pixels[codes == np.bincount(codes).argmax()], axis=0).astype(np.float32)
+        own = cv2.cvtColor(own_rgb.astype(np.uint8).reshape(1, 1, 3), cv2.COLOR_RGB2LAB).reshape(3).astype(np.float32)
+        distance = np.linalg.norm(colours - own, axis=2)
+        if float((distance[part] <= CONTENT_EVEN_DISTANCE).mean()) < CONTENT_EVEN:
+            continue
+        # Its own outline and border belong to the card.
+        rim = _dilate(~_fill_interior(part), CONTENT_RIM)
+        other = part & (distance > CONTENT_COLOUR)
+        if not other.any() or other.sum() > CONTENT_MAX_SHARE * part.sum():
+            continue
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(other.astype(np.uint8), connectivity=8)
+        crisp_here, rim_count = crisp[y0:y1, x0:x1], np.bincount(labels[rim], minlength=count)
+        # (label, colour, x, y, width, height) of each piece worth lifting.
+        pieces: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for label in range(1, count):
+            area = int(stats[label, cv2.CC_STAT_AREA])
+            if area < CRUMB_MIN_PIXELS or rim_count[label] > CONTENT_ON_RIM * area:
+                continue
+            bx, by, bw, bh = (int(v) for v in stats[label, :4])
+            sx0, sy0 = max(0, bx - 1), max(0, by - 1)
+            piece = labels[sy0 : by + bh + 1, sx0 : bx + bw + 1] == label
+            ring = _dilate(piece, 1) & ~piece
+            if float(crisp_here[sy0 : by + bh + 1, sx0 : bx + bw + 1][ring].mean()) < CONTENT_CRISP:
+                continue
+            pieces.append((label, np.median(colours[sy0 : by + bh + 1, sx0 : bx + bw + 1][piece], axis=0), stats[label, :4].astype(int)))
+        if not pieces:
+            continue
+        # Letters of one word, or strokes of one mark, are lifted together: close
+        # to each other for their size, and of one colour.
+        group = list(range(len(pieces)))
+
+        def find(i: int) -> int:
+            while group[i] != i:
+                group[i] = group[group[i]]
+                i = group[i]
+            return i
+
+        def reaches(a: np.ndarray, b: np.ndarray) -> bool:
+            low = min(a[3], b[3])
+            apart_x = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
+            apart_y = max(a[1], b[1]) - min(a[1] + a[3], b[1] + b[3])
+            # Strokes of one mark nearly touch; words of one line share a line.
+            touching = max(apart_x, apart_y) <= max(2, int(low * CONTENT_TOUCH))
+            in_line = -apart_y >= CONTENT_LINE * low and apart_x <= low * CONTENT_GROUP
+            return touching or in_line
+
+        for i in range(len(pieces)):
+            for j in range(i + 1, len(pieces)):
+                if float(np.linalg.norm(pieces[i][1] - pieces[j][1])) <= CONTENT_COLOUR and reaches(
+                    pieces[i][2], pieces[j][2]
+                ):
+                    group[find(i)] = find(j)
+        root_of = np.zeros(count, np.int32)
+        for i, (label, _, _) in enumerate(pieces):
+            root_of[label] = find(i) + 1
+        for root in {find(i) for i in range(len(pieces))}:
+            members = [box for i, (_, _, box) in enumerate(pieces) if find(i) == root]
+            gx0 = max(0, min(b[0] for b in members) - 1)
+            gy0 = max(0, min(b[1] for b in members) - 1)
+            gx1 = min(part.shape[1], max(b[0] + b[2] for b in members) + 1)
+            gy1 = min(part.shape[0], max(b[1] + b[3] for b in members) + 1)
+            drawn = root_of[labels[gy0:gy1, gx0:gx1]] == root + 1
+            if drawn.sum() < min_pixels:
+                continue
+            # With the blended rim, whose opacity the two colours tell.
+            mask = np.zeros(card.shape, bool)
+            mask[y0 + gy0 : y0 + gy1, x0 + gx0 : x0 + gx1] = _dilate(drawn, 1) & part[gy0:gy1, gx0:gx1]
+            card &= ~mask
+            ink = np.median(rgb[y0 + gy0 : y0 + gy1, x0 + gx0 : x0 + gx1][drawn], axis=0).astype(np.float32)
+            lifted.append((mask, own_rgb, ink))
+    return lifted
 
 
 def _absorb_nested(masks: list[np.ndarray], regions: np.ndarray, found_in_gaps: np.ndarray) -> list[np.ndarray]:
@@ -1205,6 +1346,10 @@ def decompose(
     selected = [_upsample(logits[index], width, height) for index in chosen]
 
     page = _find_page(rgb, logits, scores)
+    # A photo against a clear sky still has a plain backdrop to cut things from, but
+    # what stands on it is photographed, not drawn: soft edges, no flat print.
+    photographic = page is not None and _is_photo_backdrop(rgb, page)
+    drawn_art = page is not None and not photographic
     # The page, plus whatever else no layer should claim.
     clear = page
     page_shadow: np.ndarray | None = None
@@ -1240,6 +1385,8 @@ def decompose(
     # What each layer shows, in English, for the model that redraws hidden parts.
     whats: dict[int, str] = {}
     word_ids: set[int] = set()
+    # Contents lifted off a card, with the card's colour and their own.
+    lifted: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     photo = page is None and understood is not None
     if photo:
         objects = [_upsample(logits[i], width, height) for i in select_masks(logits, scores, point_ids, "medium", 80)]
@@ -1270,6 +1417,10 @@ def decompose(
             owner[mask] = z
         visible = [_clean_visible(owner == z, min_pixels) for z in range(len(selected))]
         visible = [mask for mask in visible if mask.sum() >= min_pixels]
+        if drawn_art and detail != "coarse":
+            for mask, card_colour, ink_colour in _lift_contents(rgb, visible, regions, found_in_gaps, min_pixels):
+                lifted[id(mask)] = (card_colour, ink_colour)
+                visible.append(mask)
     marks_over: list[tuple[int, int]] = []
     shape_hints: dict[int, np.ndarray] = {}
     if visible and not photo:
@@ -1279,7 +1430,12 @@ def decompose(
             visible = _merge_parts(rgb, visible, regions, page, found_in_gaps)
             visible = _join_cut_pieces(rgb, visible, page, word_ids)
             # Too small to be worth a row in the layer list: crumbs picks them up.
-            visible = [mask for mask in visible if mask.sum() >= pixels * GAP_MIN_AREA and not _is_scattered(mask)]
+            # Words and marks lifted off a card are small, yet clearly things of their own.
+            visible = [
+                mask
+                for mask in visible
+                if (mask.sum() >= pixels * GAP_MIN_AREA or id(mask) in lifted) and not _is_scattered(mask)
+            ]
         if page is not None:
             # Figures stand in front of the panels and ellipses around them. Among
             # those, the one that reaches around the others lies furthest back.
@@ -1336,16 +1492,26 @@ def decompose(
     hole = np.zeros((height, width), bool)
     for i, mask in enumerate(visible):
         progress("Đang làm mịn biên", 0.3 + 0.45 * i / len(visible))
-        alpha, box, radius = matte(rgb, mask, edge * FLAT_EDGE_SCALE if page is not None else edge)
+        alpha, box, radius = matte(rgb, mask, edge * FLAT_EDGE_SCALE if drawn_art else edge)
         x0, y0, x1, y1 = box
         if page is not None:
             # Drawn shapes are solid up to their last pixel. A sliver the colour of
             # what lies behind it would otherwise be matted away to nothing.
             alpha = np.maximum(alpha, (~_dilate(~mask[y0:y1, x0:x1], 1)).astype(np.float32))
+        if id(mask) in lifted:
+            # Thin print on a card is lost by the matting model, but over a known plain
+            # colour each pixel's opacity is simply how far it is towards the print's colour.
+            card_colour, ink_colour = lifted[id(mask)]
+            towards = ink_colour - card_colour
+            mixed = ((rgb[y0:y1, x0:x1].astype(np.float32) - card_colour) @ towards) / max(float(towards @ towards), 1.0)
+            core = ~_dilate(~mask[y0:y1, x0:x1], 1)
+            alpha = np.where(mask[y0:y1, x0:x1], np.maximum(np.clip(mixed, 0, 1), core), 0).astype(np.float32)
         alphas.append((alpha, box, radius))
         hole[y0:y1, x0:x1] |= alpha > ALPHA_MIN
     # Shadows come off first, or LaMa would extend them across the hole.
     source = rgb
+    # The colours the layers are cut from: the picture, minus shadows that fall on other layers.
+    colours = rgb
     darkening = None
     shadow_parts: dict[int, Layer] = {}
     if with_shadows:
@@ -1353,10 +1519,23 @@ def decompose(
 
         progress("Đang tách bóng đổ", 0.75)
         darkening = shadow.estimate(rgb, hole)
+        on_layers = np.zeros((height, width), np.float32)
+        cast_by = np.full((height, width), -1, np.int32)
         if page is not None:
             # Now that every object is known, the whole of each soft shadow can be told apart.
             darkening = np.maximum(darkening, shadow.on_page(rgb, page, hole))
-        if darkening.any():
+        if drawn_art:
+            # A card's shadow also falls on the cards below it, not just on the page.
+            not_surfaces = {z for z, mask in enumerate(visible) if id(mask) in word_ids or mask is crumbs}
+            on_layers, cast_by = shadow.on_surfaces(
+                rgb, [np.zeros_like(mask) if mask is crumbs else mask for mask in visible], not_surfaces
+            )
+            if on_layers.any():
+                lower = np.zeros((height, width), bool)
+                for z, mask in enumerate(visible):
+                    lower |= mask & (cast_by > z)
+                colours = np.where(lower[..., None], shadow.relight(rgb, np.where(lower, on_layers, 0)), rgb)
+        if darkening.any() or on_layers.any():
             source = shadow.relight(rgb, darkening)
             # Each shadow belongs to the object nearest to it.
             owners = np.full((height, width), -1, np.int32)
@@ -1377,12 +1556,21 @@ def decompose(
                 unknown = _dilate(hole, SHADOW_EDGE)
                 levels = np.repeat(np.clip(darkening * 255 + 0.5, 0, 255).astype(np.uint8)[..., None], 3, axis=2)
                 carried = _smooth_fill(levels, ~unknown)[..., 0] / 255.0
+                # Only a little way, fading out: deep under a card nothing tells where
+                # its shadow goes, and moving the card would uncover a guessed blot.
+                away = cv2.distanceTransform((darkening <= shadow.ALPHA_EPS).astype(np.uint8), cv2.DIST_L2, 5)
+                carried = carried * np.clip(1 - away / SHADOW_CARRY, 0, 1)
                 cast = np.where(unknown, np.maximum(carried, darkening), darkening).astype(np.float32)
             for z in range(len(visible)):
                 # Only an object with shadow showing around it has a shadow of its own.
-                if ((nearest == z) & (darkening > shadow.ALPHA_EPS)).sum() < SHADOW_MIN_PIXELS:
+                on_page = ((nearest == z) & (darkening > shadow.ALPHA_EPS)).sum() >= SHADOW_MIN_PIXELS
+                on_others = ((cast_by == z) & (on_layers > shadow.ALPHA_EPS)).sum() >= SHADOW_MIN_PIXELS
+                if not on_page and not on_others:
                     continue
-                layer = shadow.make_layer(np.where(nearest == z, cast, 0).astype(np.float32), f"Bóng đổ {z + 1}")
+                own = np.where(nearest == z, cast, 0) if on_page else np.zeros((height, width), np.float32)
+                if on_others:
+                    own = np.maximum(own, np.where(cast_by == z, on_layers, 0))
+                layer = shadow.make_layer(own.astype(np.float32), f"Bóng đổ {z + 1}")
                 if layer is not None:
                     shadow_parts[z] = layer
 
@@ -1439,8 +1627,8 @@ def decompose(
                 in_front = ", ".join(
                     sorted({whats[id(m)][2:] for m in visible[i + 1 :] if whats.get(id(m)) and (near & m).any()})
                 )
-                style = "flat" if page is not None else "photo"
-                drawn = complete.complete(rgb, mask, uppers[i], whats[id(mask)], style, in_front)
+                style = "flat" if drawn_art else "photo"
+                drawn = complete.complete(colours, mask, uppers[i], whats[id(mask)], style, in_front)
                 if drawn is not None and drawn[0].any():
                     hidden_parts[i] = drawn
 
@@ -1453,7 +1641,7 @@ def decompose(
             layers.append(shadow_parts[i])
             _composite(under, shadow_parts[i])
         x0, y0, x1, y1 = box
-        crop_rgb = rgb[y0:y1, x0:x1]
+        crop_rgb = colours[y0:y1, x0:x1]
         crop_upper = upper[y0:y1, x0:x1]
         crop_mask = mask[y0:y1, x0:x1]
         rgba = decontaminate(crop_rgb, under[y0:y1, x0:x1], alpha)
@@ -1462,8 +1650,8 @@ def decompose(
         if crop_upper.any() and id(mask) not in word_ids:
             rgba = _extend_under(
                 rgba, crop_rgb, crop_mask, crop_upper, radius,
-                flat=page is not None,
-                surface=page is not None and _is_surface(mask, regions, found_in_gaps),
+                flat=drawn_art,
+                surface=drawn_art and _is_surface(mask, regions, found_in_gaps),
                 open_to=~(crop_mask | crop_upper | unowned[y0:y1, x0:x1]),
             )
 
@@ -1473,7 +1661,7 @@ def decompose(
         if id(mask) in shape_hints:
             hinted = shape_hints[id(mask)] & upper & ~mask
             if hinted.any():
-                rgba, x0, y0 = _add_hidden(rgba, x0, y0, hinted, _continue_colours(rgb, mask, hinted))
+                rgba, x0, y0 = _add_hidden(rgba, x0, y0, hinted, _continue_colours(colours, mask, hinted))
 
         if i in hidden_parts:
             rgba, x0, y0 = _add_hidden(rgba, x0, y0, *hidden_parts[i])
