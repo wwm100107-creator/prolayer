@@ -1,3 +1,28 @@
+<div align="center">
+
+# ProLayer — Local-First AI Image Layer Decomposer
+
+**Decompose flat raster images into editable objects, typography, multiply shadows, and inpainted backgrounds — exported directly to native PSD, SVG, PNG, or ZIP.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Backend-Python%203.12%20%2F%20PyTorch-3776ab?style=flat-square&logo=python&logoColor=white)](backend/requirements.txt)
+[![TypeScript](https://img.shields.io/badge/Frontend-TypeScript%20%2F%20Vite-3178c6?style=flat-square&logo=typescript&logoColor=white)](frontend/package.json)
+[![Exports](https://img.shields.io/badge/Export-PSD%20%7C%20SVG%20%7C%20PNG%20%7C%20ZIP-10b981?style=flat-square)](frontend/src/exporter.ts)
+[![Last Commit](https://img.shields.io/github/last-commit/wwm100107-creator/prolayer?style=flat-square&color=8b5cf6)](https://github.com/wwm100107-creator/prolayer/commits/main)
+
+*English Executive Overview below · Full Vietnamese technical documentation follows after the divider.*
+
+</div>
+
+## Overview & Key Highlights
+
+- **Multi-Model Local Vision Pipeline:** Orchestrates SAM 2, ViTMatte, Mask2Former, Depth Anything, CLIP, LaMa, Stable Diffusion inpainting, EasyOCR + TrOCR, and VTracer on a local NVIDIA GPU via FastAPI (`backend/app/`).
+- **True Editable Layer Reconstruction:** Separates foreground objects by depth order, completes occluded regions, extracts editable text layers, isolates physics-based multiply shadows, and inpaints clean background plates.
+- **Interactive Studio & Design-Tool Exports:** Edit layers live on a TypeScript + Fabric.js canvas (`frontend/src/editor.ts`) and export production-ready `.psd` (`ag-psd`), vectorized `.svg`, lossless `.png`, or bundled `.zip` archives.
+- **Hybrid Local / Remote Workflow:** Run locally via `setup.ps1` + `run.ps1`, or bridge a Vercel-hosted frontend to your GPU machine securely over Tailscale Funnel (`run-public.ps1`).
+
+---
+
 # ProLayer
 
 Web tách một ảnh phẳng thành các layer chỉnh sửa được: phần tử, chữ, bóng đổ và nền đã vá. Xuất ra PSD, SVG, PNG hoặc ZIP. Giao diện chạy trên Vercel, AI chạy trên GPU của máy qua server Python.
